@@ -28,6 +28,15 @@ type PeerMessage =
   | { type: "state"; room: PublicRoomState }
   | { type: "error"; message: string };
 
+interface SavedHostSession {
+  role: "host";
+  password: string;
+  name: string;
+  room: PublicRoomState;
+}
+
+const SESSION_STORAGE_KEY = "othello_p2p_session_v1";
+
 function passwordToPeerId(password: string): string {
   const normalized = password.trim().toLowerCase();
   const bytes = new TextEncoder().encode(normalized);
@@ -107,15 +116,50 @@ export function OthelloGame() {
   }, []);
 
   useEffect(() => {
+    const handleUnload = () => {
+      cleanupPeer();
+    };
+    window.addEventListener("beforeunload", handleUnload);
+    window.addEventListener("pagehide", handleUnload);
     return () => {
+      window.removeEventListener("beforeunload", handleUnload);
+      window.removeEventListener("pagehide", handleUnload);
       cleanupPeer();
     };
   }, [cleanupPeer]);
 
-  const updateRoom = useCallback((next: PublicRoomState) => {
-    roomRef.current = next;
-    setRoom(next);
+  const clearSavedSession = useCallback(() => {
+    try {
+      sessionStorage.removeItem(SESSION_STORAGE_KEY);
+    } catch {
+      // Ignore storage errors
+    }
   }, []);
+
+  const updateRoom = useCallback(
+    (next: PublicRoomState, persistHostName?: string) => {
+      roomRef.current = next;
+      setRoom(next);
+      if (next.status === "finished") {
+        clearSavedSession();
+        return;
+      }
+      if (persistHostName !== undefined) {
+        try {
+          const payload: SavedHostSession = {
+            role: "host",
+            password: next.code,
+            name: persistHostName,
+            room: next,
+          };
+          sessionStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(payload));
+        } catch {
+          // Ignore storage errors
+        }
+      }
+    },
+    [clearSavedSession]
+  );
 
   const applyHostMove = useCallback(
     (row: number, col: number, color: PlayerColor) => {
@@ -158,7 +202,7 @@ export function OthelloGame() {
         updatedAt: Date.now(),
       };
 
-      updateRoom(nextRoom);
+      updateRoom(nextRoom, nextRoom.players.black.name);
 
       if (connRef.current && connRef.current.open) {
         connRef.current.send({ type: "state", room: nextRoom } satisfies PeerMessage);
@@ -166,13 +210,175 @@ export function OthelloGame() {
 
       // Release the password immediately after the game finishes so anyone can reuse it
       if (result.gameOver) {
+        clearSavedSession();
         setTimeout(() => {
           cleanupPeer();
         }, 600);
       }
     },
-    [cleanupPeer, updateRoom]
+    [cleanupPeer, clearSavedSession, updateRoom]
   );
+
+  const startHostSession = useCallback(
+    async (
+      password: string,
+      hostName: string,
+      restoredRoom: PublicRoomState | null,
+      maxRetries: number
+    ) => {
+      setError(null);
+      setLoadingAction("create");
+      cleanupPeer();
+
+      const peerId = passwordToPeerId(password);
+
+      for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        const result = await new Promise<"opened" | "unavailable" | "failed">(
+          async (resolve) => {
+            try {
+              const { default: PeerClass } = await import("peerjs");
+              const peer = new PeerClass(peerId);
+              peerRef.current = peer;
+              let settled = false;
+
+              const timeout = setTimeout(() => {
+                if (!settled) {
+                  settled = true;
+                  cleanupPeer();
+                  resolve("failed");
+                }
+              }, 10000);
+
+              peer.on("open", () => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timeout);
+
+                const initialRoom =
+                  restoredRoom ?? createInitialRoom(password, hostName);
+                updateRoom(initialRoom, hostName);
+                setMyColor("black");
+                setLoadingAction(null);
+                resolve("opened");
+              });
+
+              peer.on("connection", (conn) => {
+                const current = roomRef.current;
+                if (!current || current.status === "finished" || connRef.current) {
+                  conn.on("open", () => {
+                    conn.send({
+                      type: "error",
+                      message: "ظرفیت این اتاق تکمیل است (۲ بازیکن حضور دارند).",
+                    } satisfies PeerMessage);
+                    setTimeout(() => conn.close(), 200);
+                  });
+                  return;
+                }
+
+                connRef.current = conn;
+
+                conn.on("data", (raw) => {
+                  const msg = raw as PeerMessage;
+                  if (!msg || typeof msg !== "object") return;
+
+                  if (msg.type === "join") {
+                    const latest = roomRef.current;
+                    if (!latest || latest.status === "finished") return;
+                    const guestName = sanitizeName(msg.name, "بازیکن ۲");
+                    const startedRoom: PublicRoomState = {
+                      ...latest,
+                      version: latest.version + 1,
+                      status: "playing",
+                      lastEvent: `${guestName} وارد بازی شد! نوبت ${
+                        latest.turn === "black" ? "مهره سیاه" : "مهره سفید"
+                      } است.`,
+                      players: {
+                        ...latest.players,
+                        white: { name: guestName, connected: true },
+                      },
+                      updatedAt: Date.now(),
+                    };
+                    updateRoom(startedRoom, latest.players.black.name);
+                    conn.send({
+                      type: "state",
+                      room: startedRoom,
+                    } satisfies PeerMessage);
+                  } else if (msg.type === "move") {
+                    applyHostMove(msg.row, msg.col, "white");
+                  }
+                });
+
+                conn.on("close", () => {
+                  const latest = roomRef.current;
+                  if (latest && latest.status === "playing") {
+                    setError("ارتباط حریف قطع شد.");
+                  }
+                  connRef.current = null;
+                });
+              });
+
+              peer.on("error", (err) => {
+                if (!settled) {
+                  settled = true;
+                  clearTimeout(timeout);
+                  cleanupPeer();
+                  resolve(
+                    err.type === "unavailable-id" ? "unavailable" : "failed"
+                  );
+                }
+              });
+            } catch {
+              resolve("failed");
+            }
+          }
+        );
+
+        if (result === "opened") {
+          return;
+        }
+
+        if (result === "unavailable" && attempt < maxRetries) {
+          await new Promise((r) => setTimeout(r, 800));
+          continue;
+        }
+
+        setLoadingAction(null);
+        if (result === "unavailable") {
+          clearSavedSession();
+          setError(
+            "این رمز در حال حاضر در یک بازی فعال استفاده شده است! رمز دیگری انتخاب کنید."
+          );
+        } else {
+          setError("خطا در ساخت اتاق. لطفاً دوباره تلاش کنید.");
+        }
+        return;
+      }
+    },
+    [applyHostMove, cleanupPeer, clearSavedSession, updateRoom]
+  );
+
+  // Restore host room automatically if the user refreshes the page
+  useEffect(() => {
+    try {
+      const raw = sessionStorage.getItem(SESSION_STORAGE_KEY);
+      if (!raw) return;
+      const saved = JSON.parse(raw) as SavedHostSession;
+      if (
+        saved.role === "host" &&
+        saved.password &&
+        saved.room &&
+        saved.room.status !== "finished"
+      ) {
+        setPlayerName(saved.name);
+        setCreatePassword(saved.password);
+        void startHostSession(saved.password, saved.name, saved.room, 4);
+      } else {
+        clearSavedSession();
+      }
+    } catch {
+      clearSavedSession();
+    }
+  }, [clearSavedSession, startHostSession]);
 
   const handleCreateRoom = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -182,99 +388,8 @@ export function OthelloGame() {
       return;
     }
 
-    setError(null);
-    setLoadingAction("create");
-    cleanupPeer();
-
-    try {
-      const { default: PeerClass } = await import("peerjs");
-      const peerId = passwordToPeerId(trimmed);
-      const hostName = sanitizeName(playerName, "بازیکن ۱");
-
-      const peer = new PeerClass(peerId);
-      peerRef.current = peer;
-
-      const timeout = setTimeout(() => {
-        if (peerRef.current === peer && !roomRef.current) {
-          cleanupPeer();
-          setLoadingAction(null);
-          setError("اتصال به سرور برقرار نشد. لطفاً دوباره تلاش کنید.");
-        }
-      }, 12000);
-
-      peer.on("open", () => {
-        clearTimeout(timeout);
-        const initialRoom = createInitialRoom(trimmed, hostName);
-        updateRoom(initialRoom);
-        setMyColor("black");
-        setLoadingAction(null);
-      });
-
-      peer.on("connection", (conn) => {
-        const current = roomRef.current;
-        if (!current || current.status !== "waiting" || connRef.current) {
-          conn.on("open", () => {
-            conn.send({
-              type: "error",
-              message: "ظرفیت این اتاق تکمیل است (۲ بازیکن حضور دارند).",
-            } satisfies PeerMessage);
-            setTimeout(() => conn.close(), 200);
-          });
-          return;
-        }
-
-        connRef.current = conn;
-
-        conn.on("data", (raw) => {
-          const msg = raw as PeerMessage;
-          if (!msg || typeof msg !== "object") return;
-
-          if (msg.type === "join") {
-            const latest = roomRef.current;
-            if (!latest || latest.status !== "waiting") return;
-            const guestName = sanitizeName(msg.name, "بازیکن ۲");
-            const startedRoom: PublicRoomState = {
-              ...latest,
-              version: latest.version + 1,
-              status: "playing",
-              lastEvent: `${guestName} وارد بازی شد! نوبت مهره سیاه است.`,
-              players: {
-                ...latest.players,
-                white: { name: guestName, connected: true },
-              },
-              updatedAt: Date.now(),
-            };
-            updateRoom(startedRoom);
-            conn.send({ type: "state", room: startedRoom } satisfies PeerMessage);
-          } else if (msg.type === "move") {
-            applyHostMove(msg.row, msg.col, "white");
-          }
-        });
-
-        conn.on("close", () => {
-          const latest = roomRef.current;
-          if (latest && latest.status === "playing") {
-            setError("ارتباط حریف قطع شد.");
-          }
-          connRef.current = null;
-        });
-      });
-
-      peer.on("error", (err) => {
-        clearTimeout(timeout);
-        setLoadingAction(null);
-        if (err.type === "unavailable-id") {
-          cleanupPeer();
-          setError("این رمز در حال حاضر در یک بازی فعال استفاده شده است! رمز دیگری انتخاب کنید.");
-        } else if (!roomRef.current) {
-          cleanupPeer();
-          setError("خطا در ساخت اتاق. لطفاً دوباره تلاش کنید.");
-        }
-      });
-    } catch {
-      setLoadingAction(null);
-      setError("خطا در راه‌اندازی اتصال. لطفاً دوباره تلاش کنید.");
-    }
+    const hostName = sanitizeName(playerName, "بازیکن ۱");
+    await startHostSession(trimmed, hostName, null, 0);
   };
 
   const handleJoinRoom = async (e: React.FormEvent) => {
@@ -378,6 +493,7 @@ export function OthelloGame() {
   );
 
   const handleLeaveRoom = () => {
+    clearSavedSession();
     cleanupPeer();
     roomRef.current = null;
     setRoom(null);
