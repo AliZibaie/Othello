@@ -4,11 +4,13 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type Peer from "peerjs";
 import type { DataConnection } from "peerjs";
 import {
+  Bot,
   Check,
   Copy,
   KeyRound,
   LogOut,
   PlusCircle,
+  RotateCcw,
   Sparkles,
   Trophy,
   Users,
@@ -18,8 +20,10 @@ import { OthelloBoard } from "./OthelloBoard";
 import {
   applyMove,
   createInitialBoard,
+  opponentColor,
   type PlayerColor,
 } from "@/lib/othello";
+import { chooseBotMove, type BotDifficulty } from "@/lib/othello-ai";
 import type { PublicRoomState } from "@/lib/types";
 
 type PeerMessage =
@@ -79,7 +83,18 @@ function createInitialRoom(password: string, hostName: string): PublicRoomState 
   };
 }
 
+const DIFFICULTY_LABELS: Record<BotDifficulty, string> = {
+  easy: "آسان",
+  medium: "متوسط",
+  hard: "سخت",
+};
+
 export function OthelloGame() {
+  const [gameMode, setGameMode] = useState<"online" | "bot">("online");
+  const [botDifficulty, setBotDifficulty] = useState<BotDifficulty>("medium");
+  const [botHumanColor, setBotHumanColor] = useState<PlayerColor>("black");
+  const [isBotThinking, setIsBotThinking] = useState(false);
+
   const [myColor, setMyColor] = useState<PlayerColor | null>(null);
   const [room, setRoom] = useState<PublicRoomState | null>(null);
 
@@ -476,6 +491,127 @@ export function OthelloGame() {
     }
   };
 
+  const applyLocalBotMove = useCallback(
+    (row: number, col: number, color: PlayerColor) => {
+      const current = roomRef.current;
+      if (!current || current.status !== "playing") return;
+      if (current.turn !== color) return;
+
+      const result = applyMove(current.board, row, col, color);
+      if (!result) return;
+
+      let lastEvent: string | null = null;
+      if (result.gameOver) {
+        if (result.winner === "draw") {
+          lastEvent = "بازی مساوی شد!";
+        } else {
+          const winnerName =
+            result.winner === "black"
+              ? current.players.black.name
+              : current.players.white?.name ?? "سفید";
+          lastEvent = `بازی تمام شد! ${winnerName} برنده شد.`;
+        }
+      } else if (result.passed) {
+        const passedColorFa = color === "black" ? "سفید" : "سیاه";
+        const againColorFa = color === "black" ? "سیاه" : "سفید";
+        lastEvent = `مهره ${passedColorFa} حرکت مجازی نداشت؛ نوبت دوباره با ${againColorFa} است!`;
+      }
+
+      const nextRoom: PublicRoomState = {
+        ...current,
+        version: current.version + 1,
+        board: result.board,
+        turn: result.nextTurn,
+        scores: result.scores,
+        status: result.gameOver ? "finished" : "playing",
+        winner: result.winner,
+        lastMove: { row, col },
+        lastFlipped: result.flipped,
+        lastEvent,
+        moveCount: current.moveCount + 1,
+        updatedAt: Date.now(),
+      };
+
+      updateRoom(nextRoom);
+    },
+    [updateRoom]
+  );
+
+  // Trigger AI move automatically when it is the bot's turn
+  useEffect(() => {
+    if (gameMode !== "bot" || !myColor || !room || room.status !== "playing") {
+      setIsBotThinking(false);
+      return;
+    }
+
+    const botColor = opponentColor(myColor);
+    if (room.turn !== botColor) {
+      setIsBotThinking(false);
+      return;
+    }
+
+    setIsBotThinking(true);
+    const delay = botDifficulty === "hard" ? 550 : 420;
+    const timer = setTimeout(() => {
+      const move = chooseBotMove(room.board, botColor, botDifficulty);
+      setIsBotThinking(false);
+      if (move) {
+        applyLocalBotMove(move.row, move.col, botColor);
+      }
+    }, delay);
+
+    return () => clearTimeout(timer);
+  }, [gameMode, myColor, room, botDifficulty, applyLocalBotMove]);
+
+  const handleStartBotGame = (
+    difficulty: BotDifficulty = botDifficulty,
+    humanColor: PlayerColor = botHumanColor
+  ) => {
+    cleanupPeer();
+    clearSavedSession();
+    setError(null);
+    setGameMode("bot");
+    setBotDifficulty(difficulty);
+    setBotHumanColor(humanColor);
+
+    const humanName = sanitizeName(playerName, "شما");
+    const botName = `ربات (${DIFFICULTY_LABELS[difficulty]})`;
+    const now = Date.now();
+
+    const botRoom: PublicRoomState = {
+      code: `BOT-${difficulty.toUpperCase()}`,
+      version: 1,
+      status: "playing",
+      board: createInitialBoard(),
+      turn: "black",
+      scores: { black: 2, white: 2 },
+      winner: null,
+      lastMove: null,
+      lastFlipped: [],
+      lastEvent: `بازی با ${botName} شروع شد!`,
+      moveCount: 0,
+      players: {
+        black: {
+          name: humanColor === "black" ? humanName : botName,
+          connected: true,
+        },
+        white: {
+          name: humanColor === "white" ? humanName : botName,
+          connected: true,
+        },
+      },
+      rematchVotes: {
+        black: false,
+        white: false,
+      },
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    updateRoom(botRoom);
+    setMyColor(humanColor);
+  };
+
   const handleMove = useCallback(
     (row: number, col: number) => {
       if (!myColor || !roomRef.current || roomRef.current.status !== "playing") {
@@ -483,13 +619,18 @@ export function OthelloGame() {
       }
       if (roomRef.current.turn !== myColor) return;
 
+      if (gameMode === "bot") {
+        applyLocalBotMove(row, col, myColor);
+        return;
+      }
+
       if (myColor === "black") {
         applyHostMove(row, col, "black");
       } else if (connRef.current && connRef.current.open) {
         connRef.current.send({ type: "move", row, col } satisfies PeerMessage);
       }
     },
-    [applyHostMove, myColor]
+    [applyHostMove, applyLocalBotMove, gameMode, myColor]
   );
 
   const handleLeaveRoom = () => {
@@ -498,6 +639,8 @@ export function OthelloGame() {
     roomRef.current = null;
     setRoom(null);
     setMyColor(null);
+    setGameMode("online");
+    setIsBotThinking(false);
     setError(null);
   };
 
@@ -554,7 +697,7 @@ export function OthelloGame() {
             </div>
           )}
 
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-5 max-w-3xl mx-auto">
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-5 max-w-5xl mx-auto">
             <form
               onSubmit={handleCreateRoom}
               className="rounded-2xl bg-slate-900/65 backdrop-blur-md border border-emerald-500/20 p-6 flex flex-col justify-between shadow-xl hover:border-emerald-400/40 transition"
@@ -617,6 +760,79 @@ export function OthelloGame() {
                 {loadingAction === "join" ? "در حال ورود..." : "ورود به بازی"}
               </button>
             </form>
+
+            <div className="rounded-2xl bg-slate-900/65 backdrop-blur-md border border-sky-500/25 p-6 flex flex-col justify-between shadow-xl hover:border-sky-400/45 transition">
+              <div>
+                <div className="w-11 h-11 rounded-xl bg-sky-500/15 border border-sky-400/30 flex items-center justify-center text-sky-300 mb-4">
+                  <Bot className="w-6 h-6" />
+                </div>
+                <h2 className="text-xl font-bold text-white mb-2">بازی با ربات</h2>
+                <p className="text-sm text-slate-400 leading-relaxed mb-4">
+                  جدا از روم آنلاین، سطح ربات و رنگ مهره‌ات رو انتخاب کن و مستقیم تمرین
+                  کن.
+                </p>
+
+                <div className="mb-3">
+                  <div className="text-xs text-slate-400 mb-1.5">سطح ربات</div>
+                  <div className="grid grid-cols-3 gap-1.5">
+                    {(["easy", "medium", "hard"] as BotDifficulty[]).map((level) => (
+                      <button
+                        key={level}
+                        type="button"
+                        onClick={() => setBotDifficulty(level)}
+                        className={[
+                          "rounded-lg py-2 text-xs font-bold border transition cursor-pointer",
+                          botDifficulty === level
+                            ? "bg-sky-400 text-slate-950 border-sky-300"
+                            : "bg-slate-950/70 text-slate-300 border-slate-700/80 hover:border-sky-400/40",
+                        ].join(" ")}
+                      >
+                        {DIFFICULTY_LABELS[level]}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="mb-4">
+                  <div className="text-xs text-slate-400 mb-1.5">رنگ مهره شما</div>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setBotHumanColor("black")}
+                      className={[
+                        "rounded-lg py-2 text-xs font-bold border transition cursor-pointer",
+                        botHumanColor === "black"
+                          ? "bg-slate-100 text-slate-950 border-white"
+                          : "bg-slate-950/70 text-slate-300 border-slate-700/80 hover:border-slate-500",
+                      ].join(" ")}
+                    >
+                      سیاه (شروع‌کننده)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setBotHumanColor("white")}
+                      className={[
+                        "rounded-lg py-2 text-xs font-bold border transition cursor-pointer",
+                        botHumanColor === "white"
+                          ? "bg-slate-100 text-slate-950 border-white"
+                          : "bg-slate-950/70 text-slate-300 border-slate-700/80 hover:border-slate-500",
+                      ].join(" ")}
+                    >
+                      سفید
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                disabled={loadingAction !== null}
+                onClick={() => handleStartBotGame(botDifficulty, botHumanColor)}
+                className="w-full rounded-xl bg-sky-400 hover:bg-sky-300 disabled:opacity-45 text-slate-950 font-bold py-3.5 px-5 transition cursor-pointer shadow-lg shadow-sky-950/40"
+              >
+                شروع بازی با ربات
+              </button>
+            </div>
           </div>
         </div>
       </main>
@@ -634,31 +850,40 @@ export function OthelloGame() {
               اتلو <span className="text-emerald-400">آنلاین</span>
             </h1>
             <div className="h-5 w-px bg-slate-700/80 hidden sm:block" />
-            <div className="flex items-center gap-2 bg-slate-950/80 border border-emerald-500/25 rounded-xl px-3 py-1.5">
-              <span className="text-xs text-slate-400">رمز اتاق:</span>
-              <span className="font-mono font-bold text-base text-emerald-300">
-                {room.code}
-              </span>
-              <button
-                type="button"
-                onClick={handleCopyCode}
-                title="کپی رمز اتاق"
-                className="text-slate-400 hover:text-white transition cursor-pointer p-0.5"
-              >
-                {copiedCode ? (
-                  <Check className="w-4 h-4 text-emerald-400" />
-                ) : (
-                  <Copy className="w-4 h-4" />
-                )}
-              </button>
-            </div>
+            {gameMode === "bot" ? (
+              <div className="flex items-center gap-2 bg-sky-500/15 border border-sky-400/30 rounded-xl px-3 py-1.5 text-sky-200 text-xs sm:text-sm font-semibold">
+                <Bot className="w-4 h-4" />
+                بازی با ربات ({DIFFICULTY_LABELS[botDifficulty]})
+              </div>
+            ) : (
+              <div className="flex items-center gap-2 bg-slate-950/80 border border-emerald-500/25 rounded-xl px-3 py-1.5">
+                <span className="text-xs text-slate-400">رمز اتاق:</span>
+                <span className="font-mono font-bold text-base text-emerald-300">
+                  {room.code}
+                </span>
+                <button
+                  type="button"
+                  onClick={handleCopyCode}
+                  title="کپی رمز اتاق"
+                  className="text-slate-400 hover:text-white transition cursor-pointer p-0.5"
+                >
+                  {copiedCode ? (
+                    <Check className="w-4 h-4 text-emerald-400" />
+                  ) : (
+                    <Copy className="w-4 h-4" />
+                  )}
+                </button>
+              </div>
+            )}
           </div>
 
           <div className="flex items-center gap-2">
-            <span className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-500/10 border border-emerald-400/25 text-emerald-300 text-xs px-3 py-2">
-              <Wifi className="w-3.5 h-3.5" />
-              اتصال مستقیم
-            </span>
+            {gameMode === "online" && (
+              <span className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-500/10 border border-emerald-400/25 text-emerald-300 text-xs px-3 py-2">
+                <Wifi className="w-3.5 h-3.5" />
+                اتصال مستقیم
+              </span>
+            )}
             <button
               type="button"
               onClick={handleLeaveRoom}
@@ -735,11 +960,13 @@ export function OthelloGame() {
                 <p className="text-sm font-semibold text-white mt-2">
                   {isMyTurn
                     ? "یکی از خانه‌های نقطه‌دار روی صفحه را انتخاب کنید."
-                    : `منتظر حرکت ${
-                        room.turn === "black"
-                          ? room.players.black.name
-                          : room.players.white?.name ?? "حریف"
-                      }...`}
+                    : isBotThinking
+                      ? "ربات در حال فکر کردن..."
+                      : `منتظر حرکت ${
+                          room.turn === "black"
+                            ? room.players.black.name
+                            : room.players.white?.name ?? "حریف"
+                        }...`}
                 </p>
               </div>
             )}
@@ -759,13 +986,33 @@ export function OthelloGame() {
                 <p className="text-sm text-slate-300 mb-4">
                   نتیجه نهایی: سیاه {room.scores.black} — سفید {room.scores.white}
                 </p>
-                <button
-                  type="button"
-                  onClick={handleLeaveRoom}
-                  className="w-full rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-sm py-3 transition cursor-pointer"
-                >
-                  بازگشت به صفحه اصلی (رمز آزاد شد)
-                </button>
+                {gameMode === "bot" ? (
+                  <div className="space-y-2">
+                    <button
+                      type="button"
+                      onClick={() => handleStartBotGame(botDifficulty, myColor)}
+                      className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-sky-400 hover:bg-sky-300 text-slate-950 font-bold text-sm py-3 transition cursor-pointer"
+                    >
+                      <RotateCcw className="w-4 h-4" />
+                      بازی مجدد با ربات
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleLeaveRoom}
+                      className="w-full rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold text-sm py-2.5 transition cursor-pointer"
+                    >
+                      بازگشت به صفحه اصلی
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={handleLeaveRoom}
+                    className="w-full rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-sm py-3 transition cursor-pointer"
+                  >
+                    بازگشت به صفحه اصلی (رمز آزاد شد)
+                  </button>
+                )}
               </div>
             )}
 
