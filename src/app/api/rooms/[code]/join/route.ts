@@ -64,7 +64,7 @@ export async function POST(
     const playerName = sanitizeName(body.name, "بازیکن ۲");
     const playerToken = generatePlayerToken();
 
-    const outcome = await store.mutate(code, (room) => {
+    const outcome = await store.mutate<{ color: "white"; playerToken: string }>(code, (room) => {
       if (room.players.white !== null) {
         return {
           error: "ظرفیت این اتاق تکمیل است (۲ بازیکن حضور دارند).",

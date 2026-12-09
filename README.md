@@ -1,95 +1,92 @@
-# اتلو آنلاین (Othello Online)
+# Othello Online
 
-بازی کلاسیک اتلو (Reversi) دو نفره آنلاین با Next.js. یک بازیکن رمز اتاق ۶ کاراکتری می‌سازد، بازیکن دوم با همان رمز وارد می‌شود و بازی شروع می‌شود. پروژه بدون دیتابیس کار می‌کند.
+A real-time two-player **Othello (Reversi)** web game built with **Next.js (App Router)**, **TypeScript**, and **Tailwind CSS** — designed to run without a database using sharded file-based room storage, with optional zero-config Upstash Redis support for multi-instance Vercel deployments.
 
-## امکانات
+## Features
 
-- قوانین کامل اتلو روی تخته ۸×۸، شامل پاس خودکار نوبت و تشخیص پایان بازی
-- ساخت اتاق با رمز ۶ کاراکتری یکتا و امکان کپی کردن رمز یا لینک دعوت (`/?room=XXXXXX`)
-- ورود بازیکن دوم با رمز یا لینک
-- اعتبارسنجی حرکت‌ها روی سرور؛ هر بازیکن فقط در نوبت خودش می‌تواند حرکت کند
-- بازی مجدد با جابه‌جایی رنگ مهره‌ها
-- بازیابی نشست با رفرش صفحه (با `sessionStorage`)
-- رابط کاربری فارسی و واکنش‌گرا
+- **Complete Othello Rules**: Standard 8×8 board, legal move calculation in all 8 directions, automatic turn passing when no legal moves exist, game-over detection, and live scoring.
+- **Room Code & Invite Link**: Create a room to generate a unique 6-character code and share either the code or a direct invite link (`/?room=XXXXXX`).
+- **Server-Side Validation**: Every move is validated on the server using per-player secret tokens (`playerToken`) to prevent turn spoofing.
+- **Rematch Support**: Both players can vote for a rematch in the same room with swapped Black/White colors.
+- **Session Persistence**: Active room sessions are stored in `sessionStorage`, allowing page refreshes without losing the match.
+- **Lightweight Polling**: Uses version-based polling (`?since=<version>`) so unchanged states return a minimal payload.
 
-## پشته فناوری
+## Tech Stack
 
-- [Next.js](https://nextjs.org) (App Router)
-- React 19 و TypeScript
+- [Next.js 15](https://nextjs.org/) (App Router)
+- React 19 & TypeScript
 - Tailwind CSS v4
-- lucide-react برای آیکون‌ها
+- `lucide-react`
 
-## اجرای لوکال
+## Getting Started
 
-پیش‌نیاز: Node.js نسخه ۱۸.۱۷ یا جدیدتر.
+Prerequisites: Node.js 18.17+
 
 ```bash
 npm install
 npm run dev
 ```
 
-سپس مرورگر را روی [http://localhost:3000](http://localhost:3000) باز کنید. برای تست دو بازیکن، یک پنجره عادی و یک پنجره ناشناس باز کنید.
+Open [http://localhost:3000](http://localhost:3000). To test two players locally, open one normal browser window and one incognito window.
 
-## ساختار پروژه
+## Project Structure
 
-```
+```text
 src/
 ├─ app/
 │  ├─ api/rooms/
-│  │  ├─ route.ts                  POST   ساخت اتاق
+│  │  ├─ route.ts                  POST   Create a new room
 │  │  └─ [code]/
-│  │     ├─ route.ts               GET    وضعیت اتاق (?since=<version>)
-│  │     ├─ join/route.ts          POST   ورود بازیکن دوم
-│  │     ├─ move/route.ts          POST   ثبت حرکت
-│  │     └─ rematch/route.ts       POST   درخواست بازی مجدد
+│  │     ├─ route.ts               GET    Fetch room state (?since=<version>)
+│  │     ├─ join/route.ts          POST   Join a room with code
+│  │     ├─ move/route.ts          POST   Submit a move
+│  │     └─ rematch/route.ts       POST   Vote for a rematch
 │  ├─ globals.css
 │  ├─ layout.tsx
 │  └─ page.tsx
 ├─ components/
-│  ├─ OthelloBoard.tsx             تخته بازی
-│  └─ OthelloGame.tsx              منطق UI و Polling
+│  ├─ OthelloBoard.tsx             Interactive 8x8 game board
+│  └─ OthelloGame.tsx              Lobby, scoreboard, and polling logic
 └─ lib/
-   ├─ othello.ts                   موتور قوانین بازی
-   ├─ storage.ts                   ذخیره‌سازی اتاق‌ها
-   └─ types.ts                     تایپ‌ها و نمای عمومی اتاق
+   ├─ othello.ts                   Core Othello game engine
+   ├─ storage.ts                   Sharded file store + optional Upstash adapter
+   └─ types.ts                     Shared TypeScript types
 ```
 
-## ذخیره‌سازی اتاق‌ها
+## Room Storage Architecture
 
-پروژه دیتابیس ندارد و وضعیت هر اتاق را به یکی از دو روش نگه می‌دارد:
+### 1. Sharded File Storage (Default — No Database)
 
-### ۱. فایل‌سیستم (پیش‌فرض)
+- Each room is stored as an individual JSON file sharded across 1,024 subdirectories by the first 2 characters of the room code:
+  `<baseDir>/<shard>/<CODE>.json`
+- **Atomic writes**: Updates are written to a temporary file and atomically renamed into place so concurrent readers never see partial JSON.
+- **Per-room mutex**: Concurrent mutations to the same room are serialized in-process while different rooms run in parallel.
+- **Lazy TTL cleanup**: Inactive rooms (2 hours) and finished games (30 minutes) are pruned probabilistically without blocking requests.
+- **Storage path**: Uses `.othello-data/rooms` locally, `/tmp/othello-rooms` on Vercel, or a custom directory via `OTHELLO_DATA_DIR`.
 
-- هر اتاق یک فایل JSON است: `<baseDir>/<2 کاراکتر اول کد>/<CODE>.json`
-- پوشه‌بندی در ۱٬۰۲۴ شارد باعث می‌شود تعداد زیاد اتاق در یک پوشه گلوگاه نشود.
-- نوشتن به‌صورت اتمیک انجام می‌شود (ابتدا فایل `.tmp` و بعد `rename`) تا فایل نیمه‌نوشته خوانده نشود.
-- هر اتاق قفل مجزای خودش را دارد؛ درخواست‌های هم‌زمان روی یک اتاق به ترتیب اجرا می‌شوند.
-- اتاق‌های غیرفعال بعد از ۲ ساعت و بازی‌های تمام‌شده بعد از ۳۰ دقیقه پاک می‌شوند.
-- مسیر پیش‌فرض: `.othello-data/rooms` در ریشه پروژه. می‌توانید با متغیر `OTHELLO_DATA_DIR` مسیر را تغییر دهید.
+### 2. Upstash Redis REST (Optional — Recommended for Vercel)
 
-### ۲. Upstash Redis (برای Vercel و چند Instance)
+On Vercel Serverless, `/tmp` is ephemeral and isolated per function instance. For high concurrency across multiple serverless instances, set the following environment variables (available via Vercel Marketplace):
 
-اگر متغیرهای زیر تنظیم شوند، ذخیره‌سازی خودکار به Upstash Redis سوئیچ می‌کند:
-
-```
+```env
 UPSTASH_REDIS_REST_URL=
 UPSTASH_REDIS_REST_TOKEN=
 ```
 
-> **توجه برای Vercel:** توابع Serverless ورسل بین چند Instance اجرا می‌شوند و فایل‌های `/tmp` بین آن‌ها مشترک نیستند. اگر بدون Upstash دیپلوی کنید، ممکن است دو بازیکن یک اتاق را روی Instance های مختلف ببینند و بازی خراب شود. برای استفاده عمومی، حتماً Upstash Redis را از Vercel Marketplace متصل کنید.
+When both variables are present, `src/lib/storage.ts` automatically switches to the zero-dependency Upstash Redis REST adapter.
 
-## دیپلوی روی Vercel
+## Deployment on Vercel
 
-1. پروژه را در یک مخزن گیت (GitHub) push کنید.
-2. در Vercel، گزینه **Add New → Project** را بزنید و مخزن را انتخاب کنید. تنظیمات پیش‌فرض Next.js کافی است.
-3. (توصیه می‌شود) از تب **Storage** یک دیتابیس **Upstash Redis** متصل کنید تا متغیرهای `UPSTASH_REDIS_REST_URL` و `UPSTASH_REDIS_REST_TOKEN` به‌طور خودکار اضافه شوند.
-4. روی **Deploy** بزنید.
+1. Push this repository to GitHub.
+2. Import the repository in [Vercel](https://vercel.com/new) (default Next.js settings work out of the box).
+3. *(Recommended for production)* Connect **Upstash Redis** from the Vercel Storage tab so `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN` are configured automatically.
+4. Click **Deploy**.
 
-## اسکریپت‌ها
+## Scripts
 
-| دستور | کاربرد |
+| Command | Description |
 | --- | --- |
-| `npm run dev` | اجرای محیط توسعه |
-| `npm run build` | ساخت نسخه production |
-| `npm run start` | اجرای نسخه build شده |
-| `npm run lint` | بررسی lint |
+| `npm run dev` | Start development server |
+| `npm run build` | Build for production |
+| `npm run start` | Start production server |
+| `npm run lint` | Run Next.js linter |

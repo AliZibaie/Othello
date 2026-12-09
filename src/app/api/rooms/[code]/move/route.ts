@@ -46,7 +46,7 @@ export async function POST(
     }
 
     const store = getRoomStore();
-    const outcome = await store.mutate(code, (room) => {
+    const outcome = await store.mutate<null>(code, (room) => {
       if (room.status !== "playing") {
         return {
           error:

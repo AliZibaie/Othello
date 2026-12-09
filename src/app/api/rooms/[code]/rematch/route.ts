@@ -29,7 +29,7 @@ export async function POST(
     }
 
     const store = getRoomStore();
-    const outcome = await store.mutate(code, (room) => {
+    const outcome = await store.mutate<{ restarted: boolean }>(code, (room) => {
       if (room.status !== "finished" || !room.players.white) {
         return { error: "درخواست بازی مجدد فقط پس از پایان بازی ممکن است.", status: 400 };
       }
