@@ -1,0 +1,74 @@
+@import "tailwindcss";
+
+@theme inline {
+  --font-sans: var(--font-vazirmatn), ui-sans-serif, system-ui, sans-serif;
+}
+
+@layer base {
+  body {
+    font-family: var(--font-vazirmatn), ui-sans-serif, system-ui, sans-serif;
+    background-image:
+      radial-gradient(circle at 18% 12%, rgba(16, 185, 129, 0.14), transparent 38%),
+      radial-gradient(circle at 82% 88%, rgba(5, 150, 105, 0.12), transparent 42%);
+    background-attachment: fixed;
+  }
+}
+
+@keyframes discPop {
+  0% {
+    transform: scale(0.35);
+    opacity: 0.4;
+  }
+  70% {
+    transform: scale(1.08);
+    opacity: 1;
+  }
+  100% {
+    transform: scale(1);
+    opacity: 1;
+  }
+}
+
+@keyframes discFlip {
+  0% {
+    transform: rotateY(0deg) scale(1);
+  }
+  50% {
+    transform: rotateY(90deg) scale(1.12);
+  }
+  100% {
+    transform: rotateY(180deg) scale(1);
+  }
+}
+
+.animate-disc-pop {
+  animation: discPop 260ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.animate-disc-flip {
+  animation: discFlip 360ms cubic-bezier(0.4, 0, 0.2, 1) forwards;
+}
+
+.disc-black {
+  background: radial-gradient(circle at 32% 28%, #475569 0%, #1e293b 32%, #090d16 78%, #02040a 100%);
+  box-shadow:
+    inset 0 2px 4px rgba(255, 255, 255, 0.22),
+    inset 0 -3px 6px rgba(0, 0, 0, 0.8),
+    0 4px 10px rgba(0, 0, 0, 0.55);
+}
+
+.disc-white {
+  background: radial-gradient(circle at 32% 28%, #ffffff 0%, #f1f5f9 48%, #cbd5e1 85%, #94a3b8 100%);
+  box-shadow:
+    inset 0 2px 4px rgba(255, 255, 255, 0.95),
+    inset 0 -3px 6px rgba(15, 23, 42, 0.28),
+    0 4px 10px rgba(0, 0, 0, 0.45);
+}
+
+.board-felt {
+  background:
+    radial-gradient(circle at 50% 45%, #126b49 0%, #0b4f36 68%, #073926 100%);
+  box-shadow:
+    0 24px 60px rgba(0, 0, 0, 0.65),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.08);
+}
