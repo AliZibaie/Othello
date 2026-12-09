@@ -34,13 +34,8 @@ Open [http://localhost:3000](http://localhost:3000). To test two players locally
 ```text
 src/
 ├─ app/
-│  ├─ api/rooms/
-│  │  ├─ route.ts                  POST   Create a new room
-│  │  └─ [code]/
-│  │     ├─ route.ts               GET    Fetch room state (?since=<version>)
-│  │     ├─ join/route.ts          POST   Join a room with code
-│  │     ├─ move/route.ts          POST   Submit a move
-│  │     └─ rematch/route.ts       POST   Vote for a rematch
+│  ├─ api/room/
+│  │  └─ route.ts                  Unified GET/POST handler (create, join, move, rematch, poll)
 │  ├─ globals.css
 │  ├─ layout.tsx
 │  └─ page.tsx

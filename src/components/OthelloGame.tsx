@@ -55,7 +55,7 @@ export function OthelloGame() {
           // Verify room still exists
           void (async () => {
             try {
-              const res = await fetch(`/api/rooms/${saved.code}`, {
+              const res = await fetch(`/api/room?code=${saved.code}`, {
                 headers: { "x-player-token": saved.playerToken },
                 cache: "no-store",
               });
@@ -109,7 +109,7 @@ export function OthelloGame() {
 
       try {
         const res = await fetch(
-          `/api/rooms/${session.code}?since=${versionRef.current}`,
+          `/api/room?code=${session.code}&since=${versionRef.current}`,
           {
             headers: { "x-player-token": session.playerToken },
             cache: "no-store",
@@ -171,10 +171,10 @@ export function OthelloGame() {
     setError(null);
     setLoadingAction("create");
     try {
-      const res = await fetch("/api/rooms", {
+      const res = await fetch("/api/room", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name: playerName }),
+        body: JSON.stringify({ action: "create", name: playerName }),
       });
       const data = (await res.json()) as {
         code?: string;
@@ -217,10 +217,10 @@ export function OthelloGame() {
     setError(null);
     setLoadingAction("join");
     try {
-      const res = await fetch(`/api/rooms/${cleaned}/join`, {
+      const res = await fetch("/api/room", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name: playerName }),
+        body: JSON.stringify({ action: "join", code: cleaned, name: playerName }),
       });
       const data = (await res.json()) as {
         code?: string;
@@ -258,10 +258,12 @@ export function OthelloGame() {
       setError(null);
       setIsSubmittingMove(true);
       try {
-        const res = await fetch(`/api/rooms/${session.code}/move`, {
+        const res = await fetch("/api/room", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
+            action: "move",
+            code: session.code,
             row,
             col,
             playerToken: session.playerToken,
@@ -293,10 +295,14 @@ export function OthelloGame() {
     setError(null);
     setIsRequestingRematch(true);
     try {
-      const res = await fetch(`/api/rooms/${session.code}/rematch`, {
+      const res = await fetch("/api/room", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ playerToken: session.playerToken }),
+        body: JSON.stringify({
+          action: "rematch",
+          code: session.code,
+          playerToken: session.playerToken,
+        }),
       });
       const data = (await res.json()) as {
         room?: PublicRoomState;
