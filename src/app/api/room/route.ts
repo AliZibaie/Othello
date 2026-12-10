@@ -2,7 +2,6 @@ import { NextResponse } from "next/server";
 import { applyMove, createInitialBoard, type PlayerColor } from "@/lib/othello";
 import {
   generatePlayerToken,
-  generateRoomCode,
   getRoomStore,
   isValidRoomCode,
   normalizeRoomCode,
@@ -21,12 +20,11 @@ function sanitizeName(name: unknown, fallback: string): string {
 export async function GET(request: Request) {
   try {
     const url = new URL(request.url);
-    const rawCode = url.searchParams.get("code") ?? "";
-    const code = normalizeRoomCode(rawCode);
+    const code = normalizeRoomCode(url.searchParams.get("code") ?? "");
 
     if (!isValidRoomCode(code)) {
       return NextResponse.json(
-        { error: "کد اتاق نامعتبر است." },
+        { error: "رمز اتاق نامعتبر است." },
         { status: 400 }
       );
     }
@@ -80,6 +78,14 @@ export async function POST(request: Request) {
     };
 
     const action = body.action;
+    const code = normalizeRoomCode(typeof body.code === "string" ? body.code : "");
+    if (!isValidRoomCode(code)) {
+      return NextResponse.json(
+        { error: "رمز اتاق باید بین ۲ تا ۲۴ کاراکتر باشد." },
+        { status: 400 }
+      );
+    }
+
     const store = getRoomStore();
 
     if (action === "create") {
@@ -87,62 +93,54 @@ export async function POST(request: Request) {
       const playerToken = generatePlayerToken();
       const now = Date.now();
 
-      for (let attempt = 0; attempt < 5; attempt++) {
-        const code = generateRoomCode();
-        const room: RoomRecord = {
-          code,
-          version: 1,
-          status: "waiting",
-          board: createInitialBoard(),
-          turn: "black",
-          scores: { black: 2, white: 2 },
-          winner: null,
-          lastMove: null,
-          lastFlipped: [],
-          lastEvent: null,
-          moveCount: 0,
-          players: {
-            black: {
-              name: playerName,
-              token: playerToken,
-              joinedAt: now,
-            },
-            white: null,
+      const room: RoomRecord = {
+        code,
+        version: 1,
+        status: "waiting",
+        board: createInitialBoard(),
+        turn: "black",
+        scores: { black: 2, white: 2 },
+        winner: null,
+        lastMove: null,
+        lastFlipped: [],
+        lastEvent: null,
+        moveCount: 0,
+        players: {
+          black: {
+            name: playerName,
+            token: playerToken,
+            joinedAt: now,
           },
-          rematchVotes: {
-            black: false,
-            white: false,
-          },
-          createdAt: now,
-          updatedAt: now,
-        };
+          white: null,
+        },
+        rematchVotes: {
+          black: false,
+          white: false,
+        },
+        createdAt: now,
+        updatedAt: now,
+      };
 
-        const created = await store.create(room);
-        if (created) {
-          return NextResponse.json(
-            {
-              code,
-              color: "black" as const,
-              playerToken,
-              room: toPublicRoom(room),
-              storageBackend: store.backend,
-            },
-            { status: 201 }
-          );
-        }
+      const created = await store.create(room);
+      if (!created) {
+        return NextResponse.json(
+          {
+            error:
+              "این رمز در حال حاضر در یک بازی فعال استفاده شده است! رمز دیگری انتخاب کنید.",
+          },
+          { status: 409 }
+        );
       }
 
       return NextResponse.json(
-        { error: "خطا در ساخت کد اتاق. لطفاً دوباره تلاش کنید." },
-        { status: 500 }
-      );
-    }
-
-    const code = normalizeRoomCode(typeof body.code === "string" ? body.code : "");
-    if (!isValidRoomCode(code)) {
-      return NextResponse.json(
-        { error: "کد اتاق باید ۶ کاراکتر معتبر باشد." },
-        { status: 400 }
+        {
+          code,
+          color: "black" as const,
+          playerToken,
+          room: toPublicRoom(room),
+          storageBackend: store.backend,
+        },
+        { status: 201 }
       );
     }
 
@@ -178,6 +176,12 @@ export async function POST(request: Request) {
       const outcome = await store.mutate<{ color: "white"; playerToken: string }>(
         code,
         (room) => {
+          if (room.status === "finished") {
+            return {
+              error: "این بازی تمام شده است؛ می‌توانید دوباره با همین رمز اتاق بسازید.",
+              status: 410,
+            };
+          }
           if (room.players.white !== null) {
             return {
               error: "ظرفیت این اتاق تکمیل است (۲ بازیکن حضور دارند).",
@@ -271,13 +275,13 @@ export async function POST(request: Request) {
         let lastEvent: string | null = null;
         if (result.gameOver) {
           if (result.winner === "draw") {
-            lastEvent = "بازی مساوی شد!";
+            lastEvent = "بازی مساوی شد! این رمز آزاد شد و دوباره قابل استفاده است.";
           } else {
             const winnerName =
               result.winner === "black"
                 ? room.players.black.name
                 : room.players.white?.name ?? "سفید";
-            lastEvent = `بازی تمام شد! ${winnerName} برنده شد.`;
+            lastEvent = `بازی تمام شد! ${winnerName} برنده شد. این رمز آزاد شد و دوباره قابل استفاده است.`;
           }
         } else if (result.passed) {
           const passedColorFa = playerColor === "black" ? "سفید" : "سیاه";
@@ -312,100 +316,18 @@ export async function POST(request: Request) {
       return NextResponse.json({ room: toPublicRoom(outcome.room) });
     }
 
-    if (action === "rematch") {
+    if (action === "leave") {
       const playerToken =
         typeof body.playerToken === "string" ? body.playerToken : "";
-      if (!playerToken) {
-        return NextResponse.json(
-          { error: "توکن بازیکن نامعتبر است." },
-          { status: 400 }
-        );
+      const existing = await store.get(code);
+      if (
+        existing &&
+        (existing.players.black.token === playerToken ||
+          existing.players.white?.token === playerToken)
+      ) {
+        await store.delete(code);
       }
-
-      const outcome = await store.mutate<{ restarted: boolean }>(
-        code,
-        (room) => {
-          if (room.status !== "finished" || !room.players.white) {
-            return {
-              error: "درخواست بازی مجدد فقط پس از پایان بازی ممکن است.",
-              status: 400,
-            };
-          }
-
-          let playerColor: PlayerColor | null = null;
-          if (room.players.black.token === playerToken) playerColor = "black";
-          else if (room.players.white.token === playerToken) playerColor = "white";
-
-          if (!playerColor) {
-            return { error: "شما عضو این اتاق نیستید.", status: 403 };
-          }
-
-          const nextVotes = {
-            ...room.rematchVotes,
-            [playerColor]: true,
-          };
-
-          if (nextVotes.black && nextVotes.white) {
-            const oldBlack = room.players.black;
-            const oldWhite = room.players.white;
-            return {
-              room: {
-                ...room,
-                status: "playing",
-                board: createInitialBoard(),
-                turn: "black",
-                scores: { black: 2, white: 2 },
-                winner: null,
-                lastMove: null,
-                lastFlipped: [],
-                lastEvent: "بازی مجدد شروع شد! جای مهره‌های سیاه و سفید عوض شد.",
-                moveCount: 0,
-                players: {
-                  black: oldWhite,
-                  white: oldBlack,
-                },
-                rematchVotes: {
-                  black: false,
-                  white: false,
-                },
-              },
-              result: { restarted: true },
-            };
-          }
-
-          const requesterName =
-            playerColor === "black"
-              ? room.players.black.name
-              : room.players.white.name;
-
-          return {
-            room: {
-              ...room,
-              rematchVotes: nextVotes,
-              lastEvent: `${requesterName} درخواست بازی مجدد داد. منتظر تایید حریف...`,
-            },
-            result: { restarted: false },
-          };
-        }
-      );
-
-      if (!outcome.ok) {
-        return NextResponse.json(
-          { error: outcome.error },
-          { status: outcome.status }
-        );
-      }
-
-      let myColor: PlayerColor = "black";
-      if (outcome.room.players.white?.token === playerToken) {
-        myColor = "white";
-      }
-
-      return NextResponse.json({
-        room: toPublicRoom(outcome.room),
-        color: myColor,
-        restarted: outcome.result.restarted,
-      });
+      return NextResponse.json({ ok: true });
     }
 
     return NextResponse.json({ error: "عملیات نامعتبر است." }, { status: 400 });

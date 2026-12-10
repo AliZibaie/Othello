@@ -4,29 +4,24 @@ import os from "node:os";
 import path from "node:path";
 import type { RoomRecord } from "./types";
 
-// Unambiguous 32-char alphabet (no 0/O, 1/I/L) -> 32^6 = ~1.07 billion room codes
-const CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
-const CODE_LENGTH = 6;
-const CODE_REGEX = /^[ABCDEFGHJKMNPQRSTUVWXYZ23456789]{6}$/;
-
-const ROOM_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours inactivity
-const FINISHED_TTL_MS = 30 * 60 * 1000; // 30 minutes after game ends
+const ROOM_TTL_MS = 2 * 60 * 60 * 1000;
+const FINISHED_TTL_MS = 30 * 60 * 1000;
 
 export function normalizeRoomCode(input: string): string {
-  return input.trim().toUpperCase().replace(/[^A-Z0-9]/g, "");
+  return input.trim().slice(0, 24);
 }
 
 export function isValidRoomCode(code: string): boolean {
-  return CODE_REGEX.test(code);
+  const cleaned = code.trim();
+  return cleaned.length >= 2 && cleaned.length <= 24;
 }
 
-export function generateRoomCode(): string {
-  const bytes = crypto.randomBytes(CODE_LENGTH);
-  let code = "";
-  for (let i = 0; i < CODE_LENGTH; i++) {
-    code += CODE_ALPHABET[bytes[i] % CODE_ALPHABET.length];
-  }
-  return code;
+export function hashRoomKey(code: string): string {
+  return crypto
+    .createHash("sha256")
+    .update(code.trim().toLowerCase())
+    .digest("hex")
+    .slice(0, 24);
 }
 
 export function generatePlayerToken(): string {
@@ -44,22 +39,16 @@ export interface RoomStore {
   create(room: RoomRecord): Promise<boolean>;
   mutate<T>(
     code: string,
-    fn: (room: RoomRecord) => { room: RoomRecord; result: T } | { error: string; status: number }
-  ): Promise<{ ok: true; room: RoomRecord; result: T } | { ok: false; error: string; status: number }>;
+    fn: (
+      room: RoomRecord
+    ) => { room: RoomRecord; result: T } | { error: string; status: number }
+  ): Promise<
+    | { ok: true; room: RoomRecord; result: T }
+    | { ok: false; error: string; status: number }
+  >;
   delete(code: string): Promise<void>;
 }
 
-/**
- * Sharded, atomic, file-based room store.
- *
- * Layout: <baseDir>/<first 2 chars of code>/<CODE>.json
- * - 1,024 shard subdirectories prevent single-directory inode/listing bottlenecks
- *   when thousands of rooms exist concurrently.
- * - Writes go to a unique temp file and atomically rename into place so readers
- *   never observe partial/corrupted JSON.
- * - Per-room async mutex serializes concurrent writes to the same room within the process.
- * - Lazy single-shard TTL cleanup prevents unbounded disk growth without blocking requests.
- */
 class FileRoomStore implements RoomStore {
   readonly backend = "file" as const;
   private readonly baseDir: string;
@@ -69,50 +58,49 @@ class FileRoomStore implements RoomStore {
     if (process.env.OTHELLO_DATA_DIR) {
       this.baseDir = path.resolve(process.env.OTHELLO_DATA_DIR);
     } else if (process.env.VERCEL) {
-      // On Vercel serverless, only /tmp is writable
       this.baseDir = path.join(os.tmpdir(), "othello-rooms");
     } else {
       this.baseDir = path.join(process.cwd(), ".othello-data", "rooms");
     }
   }
 
-  private getPaths(code: string): { shardDir: string; filePath: string } {
-    if (!isValidRoomCode(code)) {
-      throw new Error("Invalid room code");
-    }
-    const shard = code.slice(0, 2);
+  private getPaths(code: string): { key: string; shardDir: string; filePath: string } {
+    const key = hashRoomKey(code);
+    const shard = key.slice(0, 2);
     const shardDir = path.join(this.baseDir, shard);
-    const filePath = path.join(shardDir, `${code}.json`);
-    return { shardDir, filePath };
+    const filePath = path.join(shardDir, `${key}.json`);
+    return { key, shardDir, filePath };
   }
 
-  private async withLock<T>(code: string, task: () => Promise<T>): Promise<T> {
-    const prev = this.locks.get(code) ?? Promise.resolve();
+  private async withLock<T>(key: string, task: () => Promise<T>): Promise<T> {
+    const prev = this.locks.get(key) ?? Promise.resolve();
     let release!: () => void;
     const next = new Promise<void>((resolve) => {
       release = resolve;
     });
     const tail = prev.then(() => next);
-    this.locks.set(code, tail);
+    this.locks.set(key, tail);
 
     await prev;
     try {
       return await task();
     } finally {
       release();
-      if (this.locks.get(code) === tail) {
-        this.locks.delete(code);
+      if (this.locks.get(key) === tail) {
+        this.locks.delete(key);
       }
     }
   }
 
-  private async atomicWrite(shardDir: string, filePath: string, room: RoomRecord): Promise<void> {
+  private async atomicWrite(
+    shardDir: string,
+    filePath: string,
+    room: RoomRecord
+  ): Promise<void> {
     await fs.mkdir(shardDir, { recursive: true });
     const tmpPath = `${filePath}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`;
-    const payload = JSON.stringify(room);
-    await fs.writeFile(tmpPath, payload, "utf8");
+    await fs.writeFile(tmpPath, JSON.stringify(room), "utf8");
 
-    // Atomic replace (with brief retry for Windows file-lock contention)
     let lastErr: unknown;
     for (let attempt = 0; attempt < 4; attempt++) {
       try {
@@ -144,9 +132,7 @@ class FileRoomStore implements RoomStore {
         return null;
       }
       return room;
-    } catch (err: unknown) {
-      const errCode = (err as NodeJS.ErrnoException)?.code;
-      if (errCode === "ENOENT") return null;
+    } catch {
       return null;
     }
   }
@@ -156,13 +142,13 @@ class FileRoomStore implements RoomStore {
   }
 
   async create(room: RoomRecord): Promise<boolean> {
-    return this.withLock(room.code, async () => {
+    const { key, shardDir, filePath } = this.getPaths(room.code);
+    return this.withLock(key, async () => {
       const existing = await this.readDirect(room.code);
-      if (existing) return false;
-      const { shardDir, filePath } = this.getPaths(room.code);
+      if (existing && existing.status !== "finished") {
+        return false;
+      }
       await this.atomicWrite(shardDir, filePath, room);
-
-      // Probabilistic background cleanup of a single random shard (~2% of room creations)
       if (Math.random() < 0.02) {
         void this.cleanupOneRandomShard();
       }
@@ -172,16 +158,26 @@ class FileRoomStore implements RoomStore {
 
   async mutate<T>(
     code: string,
-    fn: (room: RoomRecord) => { room: RoomRecord; result: T } | { error: string; status: number }
-  ): Promise<{ ok: true; room: RoomRecord; result: T } | { ok: false; error: string; status: number }> {
+    fn: (
+      room: RoomRecord
+    ) => { room: RoomRecord; result: T } | { error: string; status: number }
+  ): Promise<
+    | { ok: true; room: RoomRecord; result: T }
+    | { ok: false; error: string; status: number }
+  > {
     if (!isValidRoomCode(code)) {
-      return { ok: false, error: "کد اتاق نامعتبر است.", status: 400 };
+      return { ok: false, error: "رمز اتاق نامعتبر است.", status: 400 };
     }
 
-    return this.withLock(code, async () => {
+    const { key, shardDir, filePath } = this.getPaths(code);
+    return this.withLock(key, async () => {
       const current = await this.readDirect(code);
       if (!current) {
-        return { ok: false, error: "اتاق مورد نظر پیدا نشد یا منقضی شده است.", status: 404 };
+        return {
+          ok: false,
+          error: "اتاق مورد نظر پیدا نشد یا منقضی شده است.",
+          status: 404,
+        };
       }
 
       const outcome = fn(current);
@@ -195,7 +191,6 @@ class FileRoomStore implements RoomStore {
         updatedAt: Date.now(),
       };
 
-      const { shardDir, filePath } = this.getPaths(code);
       await this.atomicWrite(shardDir, filePath, updated);
       return { ok: true, room: updated, result: outcome.result };
     });
@@ -203,8 +198,8 @@ class FileRoomStore implements RoomStore {
 
   async delete(code: string): Promise<void> {
     if (!isValidRoomCode(code)) return;
-    await this.withLock(code, async () => {
-      const { filePath } = this.getPaths(code);
+    const { key, filePath } = this.getPaths(code);
+    await this.withLock(key, async () => {
       await fs.unlink(filePath).catch(() => {});
     });
   }
@@ -223,7 +218,6 @@ class FileRoomStore implements RoomStore {
         const fullPath = path.join(shardPath, file);
         try {
           const stat = await fs.stat(fullPath);
-          // Fast-path check using file mtime before parsing JSON
           if (now - stat.mtimeMs > FINISHED_TTL_MS) {
             const raw = await fs.readFile(fullPath, "utf8");
             const room = JSON.parse(raw) as RoomRecord;
@@ -232,7 +226,7 @@ class FileRoomStore implements RoomStore {
             }
           }
         } catch {
-          // Ignore races with active requests
+          // Ignore races
         }
       }
     } catch {
@@ -241,11 +235,6 @@ class FileRoomStore implements RoomStore {
   }
 }
 
-/**
- * Optional zero-dependency Upstash Redis REST store.
- * Automatically activates if UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN
- * are configured in Vercel environment variables for multi-instance serverless scaling.
- */
 class UpstashRoomStore implements RoomStore {
   readonly backend = "upstash" as const;
   private readonly url: string;
@@ -257,7 +246,7 @@ class UpstashRoomStore implements RoomStore {
   }
 
   private key(code: string): string {
-    return `othello:room:${code}`;
+    return `othello:room:v2:${hashRoomKey(code)}`;
   }
 
   private async cmd<T = unknown>(...args: (string | number)[]): Promise<T> {
@@ -285,28 +274,34 @@ class UpstashRoomStore implements RoomStore {
   }
 
   async create(room: RoomRecord): Promise<boolean> {
+    const existing = await this.get(room.code);
+    if (existing && existing.status !== "finished") {
+      return false;
+    }
     const ttlSec = Math.ceil(ROOM_TTL_MS / 1000);
-    const res = await this.cmd<string | null>(
-      "SET",
-      this.key(room.code),
-      JSON.stringify(room),
-      "EX",
-      ttlSec,
-      "NX"
-    );
-    return res === "OK";
+    await this.cmd("SET", this.key(room.code), JSON.stringify(room), "EX", ttlSec);
+    return true;
   }
 
   async mutate<T>(
     code: string,
-    fn: (room: RoomRecord) => { room: RoomRecord; result: T } | { error: string; status: number }
-  ): Promise<{ ok: true; room: RoomRecord; result: T } | { ok: false; error: string; status: number }> {
+    fn: (
+      room: RoomRecord
+    ) => { room: RoomRecord; result: T } | { error: string; status: number }
+  ): Promise<
+    | { ok: true; room: RoomRecord; result: T }
+    | { ok: false; error: string; status: number }
+  > {
     if (!isValidRoomCode(code)) {
-      return { ok: false, error: "کد اتاق نامعتبر است.", status: 400 };
+      return { ok: false, error: "رمز اتاق نامعتبر است.", status: 400 };
     }
     const current = await this.get(code);
     if (!current) {
-      return { ok: false, error: "اتاق مورد نظر پیدا نشد یا منقضی شده است.", status: 404 };
+      return {
+        ok: false,
+        error: "اتاق مورد نظر پیدا نشد یا منقضی شده است.",
+        status: 404,
+      };
     }
     const outcome = fn(current);
     if ("error" in outcome) {
@@ -334,10 +329,12 @@ let cachedStore: RoomStore | null = null;
 
 export function getRoomStore(): RoomStore {
   if (cachedStore) return cachedStore;
-  const upstashUrl = process.env.UPSTASH_REDIS_REST_URL;
-  const upstashToken = process.env.UPSTASH_REDIS_REST_TOKEN;
-  if (upstashUrl && upstashToken) {
-    cachedStore = new UpstashRoomStore(upstashUrl, upstashToken);
+  const url =
+    process.env.UPSTASH_REDIS_REST_URL ?? process.env.KV_REST_API_URL;
+  const token =
+    process.env.UPSTASH_REDIS_REST_TOKEN ?? process.env.KV_REST_API_TOKEN;
+  if (url && token) {
+    cachedStore = new UpstashRoomStore(url, token);
   } else {
     cachedStore = new FileRoomStore();
   }

@@ -1,8 +1,6 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import type Peer from "peerjs";
-import type { DataConnection } from "peerjs";
 import {
   Bot,
   Check,
@@ -26,26 +24,13 @@ import {
 import { chooseBotMove, type BotDifficulty } from "@/lib/othello-ai";
 import type { PublicRoomState } from "@/lib/types";
 
-type PeerMessage =
-  | { type: "join"; name: string; clientId?: string }
-  | { type: "move"; row: number; col: number }
-  | { type: "state"; room: PublicRoomState }
-  | { type: "error"; message: string };
-
 type SavedActiveSession =
   | {
       mode: "online";
-      role: "host";
-      password: string;
+      code: string;
+      color: PlayerColor;
+      playerToken: string;
       name: string;
-      room: PublicRoomState;
-    }
-  | {
-      mode: "online";
-      role: "guest";
-      password: string;
-      name: string;
-      room: PublicRoomState;
     }
   | {
       mode: "bot";
@@ -55,55 +40,18 @@ type SavedActiveSession =
       room: PublicRoomState;
     };
 
-const SESSION_PREFIX = "othello_active_game_v2_";
-
-function passwordToPeerId(password: string): string {
-  const normalized = password.trim().toLowerCase();
-  const bytes = new TextEncoder().encode(normalized);
-  let hex = "";
-  for (const b of bytes) {
-    hex += b.toString(16).padStart(2, "0");
-  }
-  return `othello-room-v1-${hex}`;
-}
-
-function sanitizeName(name: string, fallback: string): string {
-  const cleaned = name.trim().slice(0, 24);
-  return cleaned.length > 0 ? cleaned : fallback;
-}
-
-function createInitialRoom(password: string, hostName: string): PublicRoomState {
-  const now = Date.now();
-  return {
-    code: password.trim(),
-    version: 1,
-    status: "waiting",
-    board: createInitialBoard(),
-    turn: "black",
-    scores: { black: 2, white: 2 },
-    winner: null,
-    lastMove: null,
-    lastFlipped: [],
-    lastEvent: null,
-    moveCount: 0,
-    players: {
-      black: { name: hostName, connected: true },
-      white: null,
-    },
-    rematchVotes: {
-      black: false,
-      white: false,
-    },
-    createdAt: now,
-    updatedAt: now,
-  };
-}
+const SESSION_PREFIX = "othello_active_game_v3_";
 
 const DIFFICULTY_LABELS: Record<BotDifficulty, string> = {
   easy: "آسان",
   medium: "متوسط",
   hard: "سخت",
 };
+
+function sanitizeName(name: string, fallback: string): string {
+  const cleaned = name.trim().slice(0, 24);
+  return cleaned.length > 0 ? cleaned : fallback;
+}
 
 export function OthelloGame() {
   const [gameMode, setGameMode] = useState<"online" | "bot">("online");
@@ -112,6 +60,7 @@ export function OthelloGame() {
   const [isBotThinking, setIsBotThinking] = useState(false);
 
   const [myColor, setMyColor] = useState<PlayerColor | null>(null);
+  const [playerToken, setPlayerToken] = useState<string | null>(null);
   const [room, setRoom] = useState<PublicRoomState | null>(null);
 
   const [playerName, setPlayerName] = useState("");
@@ -120,47 +69,14 @@ export function OthelloGame() {
   const [loadingAction, setLoadingAction] = useState<"create" | "join" | null>(
     null
   );
+  const [isSubmittingMove, setIsSubmittingMove] = useState(false);
   const [isRestoring, setIsRestoring] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [copiedCode, setCopiedCode] = useState(false);
 
-  const peerRef = useRef<Peer | null>(null);
-  const connRef = useRef<DataConnection | null>(null);
   const roomRef = useRef<PublicRoomState | null>(null);
+  const versionRef = useRef<number>(0);
   const clientIdRef = useRef<string>("local");
-  const guestClientIdRef = useRef<string | null>(null);
-
-  const cleanupPeer = useCallback(() => {
-    if (connRef.current) {
-      try {
-        connRef.current.close();
-      } catch {
-        // Ignore close error
-      }
-      connRef.current = null;
-    }
-    if (peerRef.current) {
-      try {
-        peerRef.current.destroy();
-      } catch {
-        // Ignore destroy error
-      }
-      peerRef.current = null;
-    }
-  }, []);
-
-  useEffect(() => {
-    const handleUnload = () => {
-      cleanupPeer();
-    };
-    window.addEventListener("beforeunload", handleUnload);
-    window.addEventListener("pagehide", handleUnload);
-    return () => {
-      window.removeEventListener("beforeunload", handleUnload);
-      window.removeEventListener("pagehide", handleUnload);
-      cleanupPeer();
-    };
-  }, [cleanupPeer]);
 
   const getStorageKey = useCallback(() => {
     return `${SESSION_PREFIX}${clientIdRef.current}`;
@@ -176,388 +92,19 @@ export function OthelloGame() {
 
   const saveSession = useCallback(
     (payload: SavedActiveSession) => {
-      if (payload.room.status === "finished") {
-        clearSavedSession();
-        return;
-      }
       try {
         localStorage.setItem(getStorageKey(), JSON.stringify(payload));
       } catch {
         // Ignore storage errors
       }
     },
-    [clearSavedSession, getStorageKey]
+    [getStorageKey]
   );
 
-  const updateRoom = useCallback(
-    (next: PublicRoomState, persist?: SavedActiveSession) => {
-      roomRef.current = next;
-      setRoom(next);
-      if (next.status === "finished") {
-        clearSavedSession();
-        return;
-      }
-      if (persist) {
-        saveSession(persist);
-      }
-    },
-    [clearSavedSession, saveSession]
-  );
-
-  const applyHostMove = useCallback(
-    (row: number, col: number, color: PlayerColor) => {
-      const current = roomRef.current;
-      if (!current || current.status !== "playing") return;
-      if (current.turn !== color) return;
-
-      const result = applyMove(current.board, row, col, color);
-      if (!result) return;
-
-      let lastEvent: string | null = null;
-      if (result.gameOver) {
-        if (result.winner === "draw") {
-          lastEvent = "بازی مساوی شد! این رمز آزاد شد و دوباره قابل استفاده است.";
-        } else {
-          const winnerName =
-            result.winner === "black"
-              ? current.players.black.name
-              : current.players.white?.name ?? "سفید";
-          lastEvent = `بازی تمام شد! ${winnerName} برنده شد. این رمز آزاد شد و دوباره قابل استفاده است.`;
-        }
-      } else if (result.passed) {
-        const passedColorFa = color === "black" ? "سفید" : "سیاه";
-        const againColorFa = color === "black" ? "سیاه" : "سفید";
-        lastEvent = `مهره ${passedColorFa} حرکت مجازی نداشت؛ نوبت دوباره با ${againColorFa} است!`;
-      }
-
-      const nextRoom: PublicRoomState = {
-        ...current,
-        version: current.version + 1,
-        board: result.board,
-        turn: result.nextTurn,
-        scores: result.scores,
-        status: result.gameOver ? "finished" : "playing",
-        winner: result.winner,
-        lastMove: { row, col },
-        lastFlipped: result.flipped,
-        lastEvent,
-        moveCount: current.moveCount + 1,
-        updatedAt: Date.now(),
-      };
-
-      updateRoom(nextRoom, {
-        mode: "online",
-        role: "host",
-        password: nextRoom.code,
-        name: nextRoom.players.black.name,
-        room: nextRoom,
-      });
-
-      if (connRef.current && connRef.current.open) {
-        connRef.current.send({ type: "state", room: nextRoom } satisfies PeerMessage);
-      }
-
-      // Release the password immediately after the game finishes so anyone can reuse it
-      if (result.gameOver) {
-        clearSavedSession();
-        setTimeout(() => {
-          cleanupPeer();
-        }, 600);
-      }
-    },
-    [cleanupPeer, clearSavedSession, updateRoom]
-  );
-
-  const startHostSession = useCallback(
-    async (
-      password: string,
-      hostName: string,
-      restoredRoom: PublicRoomState | null,
-      maxRetries: number
-    ) => {
-      setError(null);
-      setLoadingAction("create");
-      cleanupPeer();
-
-      const peerId = passwordToPeerId(password);
-
-      for (let attempt = 0; attempt <= maxRetries; attempt++) {
-        const result = await new Promise<"opened" | "unavailable" | "failed">(
-          async (resolve) => {
-            try {
-              const { default: PeerClass } = await import("peerjs");
-              const peer = new PeerClass(peerId);
-              peerRef.current = peer;
-              let settled = false;
-
-              const timeout = setTimeout(() => {
-                if (!settled) {
-                  settled = true;
-                  cleanupPeer();
-                  resolve("failed");
-                }
-              }, 10000);
-
-              peer.on("open", () => {
-                if (settled) return;
-                settled = true;
-                clearTimeout(timeout);
-
-                const initialRoom =
-                  restoredRoom ?? createInitialRoom(password, hostName);
-                updateRoom(initialRoom, {
-                  mode: "online",
-                  role: "host",
-                  password,
-                  name: hostName,
-                  room: initialRoom,
-                });
-                setGameMode("online");
-                setMyColor("black");
-                setLoadingAction(null);
-                resolve("opened");
-              });
-
-              peer.on("connection", (conn) => {
-                const current = roomRef.current;
-                if (!current || current.status === "finished") {
-                  conn.on("open", () => {
-                    conn.send({
-                      type: "error",
-                      message: "این بازی به پایان رسیده است.",
-                    } satisfies PeerMessage);
-                    setTimeout(() => conn.close(), 200);
-                  });
-                  return;
-                }
-
-                conn.on("data", (raw) => {
-                  const msg = raw as PeerMessage;
-                  if (!msg || typeof msg !== "object") return;
-
-                  if (msg.type === "join") {
-                    const latest = roomRef.current;
-                    if (!latest || latest.status === "finished") return;
-
-                    const isSameGuest =
-                      Boolean(msg.clientId) &&
-                      guestClientIdRef.current === msg.clientId;
-                    const activeOtherConn =
-                      connRef.current &&
-                      connRef.current !== conn &&
-                      connRef.current.open &&
-                      !isSameGuest;
-
-                    if (latest.players.white !== null && activeOtherConn) {
-                      conn.send({
-                        type: "error",
-                        message: "ظرفیت این اتاق تکمیل است (۲ بازیکن حضور دارند).",
-                      } satisfies PeerMessage);
-                      setTimeout(() => conn.close(), 200);
-                      return;
-                    }
-
-                    if (connRef.current && connRef.current !== conn) {
-                      try {
-                        connRef.current.close();
-                      } catch {
-                        // Ignore close error
-                      }
-                    }
-
-                    connRef.current = conn;
-                    if (msg.clientId) {
-                      guestClientIdRef.current = msg.clientId;
-                    }
-
-                    const guestName = sanitizeName(
-                      msg.name,
-                      latest.players.white?.name ?? "بازیکن ۲"
-                    );
-                    const startedRoom: PublicRoomState = {
-                      ...latest,
-                      version: latest.version + 1,
-                      status: "playing",
-                      lastEvent: isSameGuest
-                        ? `${guestName} دوباره به بازی متصل شد.`
-                        : `${guestName} وارد بازی شد! نوبت ${
-                            latest.turn === "black" ? "مهره سیاه" : "مهره سفید"
-                          } است.`,
-                      players: {
-                        ...latest.players,
-                        white: { name: guestName, connected: true },
-                      },
-                      updatedAt: Date.now(),
-                    };
-                    updateRoom(startedRoom, {
-                      mode: "online",
-                      role: "host",
-                      password: startedRoom.code,
-                      name: startedRoom.players.black.name,
-                      room: startedRoom,
-                    });
-                    conn.send({
-                      type: "state",
-                      room: startedRoom,
-                    } satisfies PeerMessage);
-                  } else if (msg.type === "move" && connRef.current === conn) {
-                    applyHostMove(msg.row, msg.col, "white");
-                  }
-                });
-
-                conn.on("close", () => {
-                  if (connRef.current === conn) {
-                    connRef.current = null;
-                    const latest = roomRef.current;
-                    if (latest && latest.status === "playing") {
-                      setError("ارتباط حریف قطع شد؛ در انتظار اتصال مجدد...");
-                    }
-                  }
-                });
-              });
-
-              peer.on("error", (err) => {
-                if (!settled) {
-                  settled = true;
-                  clearTimeout(timeout);
-                  cleanupPeer();
-                  resolve(
-                    err.type === "unavailable-id" ? "unavailable" : "failed"
-                  );
-                }
-              });
-            } catch {
-              resolve("failed");
-            }
-          }
-        );
-
-        if (result === "opened") {
-          return;
-        }
-
-        if (result === "unavailable" && attempt < maxRetries) {
-          await new Promise((r) => setTimeout(r, 800));
-          continue;
-        }
-
-        setLoadingAction(null);
-        if (result === "unavailable") {
-          clearSavedSession();
-          setError(
-            "این رمز در حال حاضر در یک بازی فعال استفاده شده است! رمز دیگری انتخاب کنید."
-          );
-        } else {
-          setError("خطا در ساخت اتاق. لطفاً دوباره تلاش کنید.");
-        }
-        return;
-      }
-    },
-    [applyHostMove, cleanupPeer, clearSavedSession, updateRoom]
-  );
-
-  const connectAsGuest = useCallback(
-    async (password: string, guestName: string, isAutoRestore: boolean) => {
-      setError(null);
-      setLoadingAction("join");
-      cleanupPeer();
-
-      try {
-        const { default: PeerClass } = await import("peerjs");
-        const targetPeerId = passwordToPeerId(password);
-
-        const peer = new PeerClass();
-        peerRef.current = peer;
-
-        const timeout = setTimeout(() => {
-          if (peerRef.current === peer && !roomRef.current) {
-            cleanupPeer();
-            setLoadingAction(null);
-            if (isAutoRestore) {
-              clearSavedSession();
-            }
-            setError("اتاقی با این رمز پیدا نشد یا پاسخ نداد.");
-          }
-        }, 12000);
-
-        peer.on("open", () => {
-          const conn = peer.connect(targetPeerId, { reliable: true });
-          connRef.current = conn;
-
-          conn.on("open", () => {
-            conn.send({
-              type: "join",
-              name: guestName,
-              clientId: clientIdRef.current,
-            } satisfies PeerMessage);
-          });
-
-          conn.on("data", (raw) => {
-            const msg = raw as PeerMessage;
-            if (!msg || typeof msg !== "object") return;
-
-            if (msg.type === "error") {
-              clearTimeout(timeout);
-              cleanupPeer();
-              clearSavedSession();
-              setLoadingAction(null);
-              setError(msg.message);
-            } else if (msg.type === "state") {
-              clearTimeout(timeout);
-              setError(null);
-              updateRoom(msg.room, {
-                mode: "online",
-                role: "guest",
-                password,
-                name: guestName,
-                room: msg.room,
-              });
-              setGameMode("online");
-              setMyColor("white");
-              setLoadingAction(null);
-
-              if (msg.room.status === "finished") {
-                clearSavedSession();
-                setTimeout(() => {
-                  cleanupPeer();
-                }, 600);
-              }
-            }
-          });
-
-          conn.on("close", () => {
-            const latest = roomRef.current;
-            if (latest && latest.status === "playing") {
-              setError("ارتباط با میزبان قطع شد.");
-            }
-          });
-        });
-
-        peer.on("error", (err) => {
-          clearTimeout(timeout);
-          setLoadingAction(null);
-          if (err.type === "peer-unavailable") {
-            cleanupPeer();
-            if (isAutoRestore) {
-              clearSavedSession();
-            }
-            setError("اتاقی با این رمز پیدا نشد یا بازی آن تمام شده است.");
-          } else if (!roomRef.current) {
-            cleanupPeer();
-            setError("خطا در اتصال به اتاق. لطفاً دوباره تلاش کنید.");
-          }
-        });
-      } catch {
-        setLoadingAction(null);
-        setError("خطا در راه‌اندازی اتصال. لطفاً دوباره تلاش کنید.");
-      }
-    },
-    [cleanupPeer, clearSavedSession, updateRoom]
-  );
-
-  // Identify client via IP + User-Agent and automatically redirect to any active game
+  // Identify client via IP + User-Agent and auto-redirect to any active game
   useEffect(() => {
     let cancelled = false;
+
     void (async () => {
       try {
         const res = await fetch("/api/identity", { cache: "no-store" });
@@ -577,37 +124,48 @@ export function OthelloGame() {
         const raw = localStorage.getItem(`${SESSION_PREFIX}${clientIdRef.current}`);
         if (raw) {
           const saved = JSON.parse(raw) as SavedActiveSession;
-          if (saved.room && saved.room.status !== "finished") {
-            if (saved.mode === "bot") {
-              setPlayerName(saved.name);
-              setGameMode("bot");
-              setBotDifficulty(saved.difficulty);
-              setBotHumanColor(saved.humanColor);
-              updateRoom(saved.room, saved);
-              setMyColor(saved.humanColor);
-              setIsRestoring(false);
-              return;
+          if (saved.mode === "bot" && saved.room && saved.room.status !== "finished") {
+            setPlayerName(saved.name);
+            setGameMode("bot");
+            setBotDifficulty(saved.difficulty);
+            setBotHumanColor(saved.humanColor);
+            roomRef.current = saved.room;
+            setRoom(saved.room);
+            setMyColor(saved.humanColor);
+            setIsRestoring(false);
+            return;
+          }
+
+          if (saved.mode === "online" && saved.code && saved.playerToken) {
+            const res = await fetch(
+              `/api/room?code=${encodeURIComponent(saved.code)}`,
+              {
+                headers: { "x-player-token": saved.playerToken },
+                cache: "no-store",
+              }
+            );
+            if (!cancelled && res.ok) {
+              const data = (await res.json()) as {
+                room?: PublicRoomState;
+                myColor?: PlayerColor | null;
+              };
+              if (data.room && data.room.status !== "finished" && data.myColor) {
+                setPlayerName(saved.name);
+                setGameMode("online");
+                setMyColor(data.myColor);
+                setPlayerToken(saved.playerToken);
+                roomRef.current = data.room;
+                versionRef.current = data.room.version;
+                setRoom(data.room);
+                setIsRestoring(false);
+                return;
+              }
             }
-            if (saved.mode === "online" && saved.role === "host") {
-              setPlayerName(saved.name);
-              setCreatePassword(saved.password);
-              setIsRestoring(false);
-              void startHostSession(saved.password, saved.name, saved.room, 4);
-              return;
-            }
-            if (saved.mode === "online" && saved.role === "guest") {
-              setPlayerName(saved.name);
-              setJoinPassword(saved.password);
-              setIsRestoring(false);
-              void connectAsGuest(saved.password, saved.name, true);
-              return;
-            }
-          } else {
             localStorage.removeItem(`${SESSION_PREFIX}${clientIdRef.current}`);
           }
         }
       } catch {
-        // Ignore corrupt saved state
+        // Ignore corrupt state
       }
 
       if (!cancelled) {
@@ -618,31 +176,77 @@ export function OthelloGame() {
     return () => {
       cancelled = true;
     };
-  }, [connectAsGuest, startHostSession, updateRoom]);
+  }, []);
 
-  const handleCreateRoom = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const trimmed = createPassword.trim();
-    if (trimmed.length < 2 || trimmed.length > 24) {
-      setError("رمز اتاق باید بین ۲ تا ۲۴ کاراکتر باشد.");
+  // Poll online room state via lightweight version check
+  useEffect(() => {
+    if (gameMode !== "online" || !room || !playerToken || room.status === "finished") {
       return;
     }
 
-    const hostName = sanitizeName(playerName, "بازیکن ۱");
-    await startHostSession(trimmed, hostName, null, 0);
-  };
+    let cancelled = false;
+    let timerId: ReturnType<typeof setTimeout> | null = null;
+    const roomCode = room.code;
 
-  const handleJoinRoom = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const trimmed = joinPassword.trim();
-    if (trimmed.length < 2 || trimmed.length > 24) {
-      setError("لطفاً رمز اتاق را وارد کنید.");
-      return;
-    }
+    const poll = async () => {
+      if (cancelled) return;
+      if (document.visibilityState === "hidden") {
+        timerId = setTimeout(poll, 2000);
+        return;
+      }
 
-    const guestName = sanitizeName(playerName, "بازیکن ۲");
-    await connectAsGuest(trimmed, guestName, false);
-  };
+      try {
+        const res = await fetch(
+          `/api/room?code=${encodeURIComponent(roomCode)}&since=${versionRef.current}`,
+          {
+            headers: { "x-player-token": playerToken },
+            cache: "no-store",
+          }
+        );
+
+        if (cancelled) return;
+
+        if (res.status === 404) {
+          clearSavedSession();
+          roomRef.current = null;
+          setRoom(null);
+          setMyColor(null);
+          setPlayerToken(null);
+          setError("اتاق بسته شده یا حریف از بازی خارج شده است.");
+          return;
+        }
+
+        if (res.ok) {
+          const data = (await res.json()) as {
+            unchanged: boolean;
+            room?: PublicRoomState;
+          };
+          if (!data.unchanged && data.room) {
+            roomRef.current = data.room;
+            versionRef.current = data.room.version;
+            setRoom(data.room);
+            if (data.room.status === "finished") {
+              clearSavedSession();
+              return;
+            }
+          }
+        }
+      } catch {
+        // Transient network hiccup; retry next tick
+      }
+
+      if (!cancelled) {
+        timerId = setTimeout(poll, 900);
+      }
+    };
+
+    timerId = setTimeout(poll, 900);
+
+    return () => {
+      cancelled = true;
+      if (timerId) clearTimeout(timerId);
+    };
+  }, [gameMode, room, playerToken, clearSavedSession]);
 
   const applyLocalBotMove = useCallback(
     (row: number, col: number, color: PlayerColor) => {
@@ -685,15 +289,22 @@ export function OthelloGame() {
         updatedAt: Date.now(),
       };
 
-      updateRoom(nextRoom, {
-        mode: "bot",
-        difficulty: botDifficulty,
-        humanColor: botHumanColor,
-        name: sanitizeName(playerName, "شما"),
-        room: nextRoom,
-      });
+      roomRef.current = nextRoom;
+      setRoom(nextRoom);
+
+      if (result.gameOver) {
+        clearSavedSession();
+      } else {
+        saveSession({
+          mode: "bot",
+          difficulty: botDifficulty,
+          humanColor: botHumanColor,
+          name: sanitizeName(playerName, "شما"),
+          room: nextRoom,
+        });
+      }
     },
-    [botDifficulty, botHumanColor, playerName, updateRoom]
+    [botDifficulty, botHumanColor, clearSavedSession, playerName, saveSession]
   );
 
   // Trigger AI move automatically when it is the bot's turn
@@ -722,16 +333,124 @@ export function OthelloGame() {
     return () => clearTimeout(timer);
   }, [gameMode, myColor, room, botDifficulty, applyLocalBotMove]);
 
+  const handleCreateRoom = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = createPassword.trim();
+    if (trimmed.length < 2 || trimmed.length > 24) {
+      setError("رمز اتاق باید بین ۲ تا ۲۴ کاراکتر باشد.");
+      return;
+    }
+
+    setError(null);
+    setLoadingAction("create");
+    try {
+      const hostName = sanitizeName(playerName, "بازیکن ۱");
+      const res = await fetch("/api/room", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "create",
+          code: trimmed,
+          name: hostName,
+        }),
+      });
+      const data = (await res.json()) as {
+        code?: string;
+        color?: PlayerColor;
+        playerToken?: string;
+        room?: PublicRoomState;
+        error?: string;
+      };
+
+      if (!res.ok || !data.code || !data.color || !data.playerToken || !data.room) {
+        setError(data.error ?? "ساخت اتاق با خطا مواجه شد.");
+        return;
+      }
+
+      setGameMode("online");
+      setMyColor(data.color);
+      setPlayerToken(data.playerToken);
+      roomRef.current = data.room;
+      versionRef.current = data.room.version;
+      setRoom(data.room);
+      saveSession({
+        mode: "online",
+        code: data.code,
+        color: data.color,
+        playerToken: data.playerToken,
+        name: hostName,
+      });
+    } catch {
+      setError("خطا در ارتباط با سرور. لطفاً دوباره تلاش کنید.");
+    } finally {
+      setLoadingAction(null);
+    }
+  };
+
+  const handleJoinRoom = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = joinPassword.trim();
+    if (trimmed.length < 2 || trimmed.length > 24) {
+      setError("لطفاً رمز اتاق را وارد کنید.");
+      return;
+    }
+
+    setError(null);
+    setLoadingAction("join");
+    try {
+      const guestName = sanitizeName(playerName, "بازیکن ۲");
+      const res = await fetch("/api/room", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "join",
+          code: trimmed,
+          name: guestName,
+        }),
+      });
+      const data = (await res.json()) as {
+        code?: string;
+        color?: PlayerColor;
+        playerToken?: string;
+        room?: PublicRoomState;
+        error?: string;
+      };
+
+      if (!res.ok || !data.code || !data.color || !data.playerToken || !data.room) {
+        setError(data.error ?? "ورود به اتاق با خطا مواجه شد.");
+        return;
+      }
+
+      setGameMode("online");
+      setMyColor(data.color);
+      setPlayerToken(data.playerToken);
+      roomRef.current = data.room;
+      versionRef.current = data.room.version;
+      setRoom(data.room);
+      saveSession({
+        mode: "online",
+        code: data.code,
+        color: data.color,
+        playerToken: data.playerToken,
+        name: guestName,
+      });
+    } catch {
+      setError("خطا در ارتباط با سرور. لطفاً دوباره تلاش کنید.");
+    } finally {
+      setLoadingAction(null);
+    }
+  };
+
   const handleStartBotGame = (
     difficulty: BotDifficulty = botDifficulty,
     humanColor: PlayerColor = botHumanColor
   ) => {
-    cleanupPeer();
     clearSavedSession();
     setError(null);
     setGameMode("bot");
     setBotDifficulty(difficulty);
     setBotHumanColor(humanColor);
+    setPlayerToken(null);
 
     const humanName = sanitizeName(playerName, "شما");
     const botName = `ربات (${DIFFICULTY_LABELS[difficulty]})`;
@@ -767,43 +486,93 @@ export function OthelloGame() {
       updatedAt: now,
     };
 
-    updateRoom(botRoom, {
+    roomRef.current = botRoom;
+    setRoom(botRoom);
+    setMyColor(humanColor);
+    saveSession({
       mode: "bot",
       difficulty,
       humanColor,
       name: humanName,
       room: botRoom,
     });
-    setMyColor(humanColor);
   };
 
   const handleMove = useCallback(
-    (row: number, col: number) => {
-      if (!myColor || !roomRef.current || roomRef.current.status !== "playing") {
-        return;
-      }
-      if (roomRef.current.turn !== myColor) return;
+    async (row: number, col: number) => {
+      const current = roomRef.current;
+      if (!myColor || !current || current.status !== "playing") return;
+      if (current.turn !== myColor) return;
 
       if (gameMode === "bot") {
         applyLocalBotMove(row, col, myColor);
         return;
       }
 
-      if (myColor === "black") {
-        applyHostMove(row, col, "black");
-      } else if (connRef.current && connRef.current.open) {
-        connRef.current.send({ type: "move", row, col } satisfies PeerMessage);
+      if (!playerToken || isSubmittingMove) return;
+      setError(null);
+      setIsSubmittingMove(true);
+      try {
+        const res = await fetch("/api/room", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            action: "move",
+            code: current.code,
+            row,
+            col,
+            playerToken,
+          }),
+        });
+        const data = (await res.json()) as {
+          room?: PublicRoomState;
+          error?: string;
+        };
+        if (!res.ok || !data.room) {
+          setError(data.error ?? "حرکت ثبت نشد.");
+          return;
+        }
+        roomRef.current = data.room;
+        versionRef.current = data.room.version;
+        setRoom(data.room);
+        if (data.room.status === "finished") {
+          clearSavedSession();
+        }
+      } catch {
+        setError("خطا در ارسال حرکت به سرور.");
+      } finally {
+        setIsSubmittingMove(false);
       }
     },
-    [applyHostMove, applyLocalBotMove, gameMode, myColor]
+    [
+      applyLocalBotMove,
+      clearSavedSession,
+      gameMode,
+      isSubmittingMove,
+      myColor,
+      playerToken,
+    ]
   );
 
-  const handleLeaveRoom = () => {
+  const handleLeaveRoom = async () => {
+    const current = roomRef.current;
+    if (gameMode === "online" && current && playerToken) {
+      void fetch("/api/room", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "leave",
+          code: current.code,
+          playerToken,
+        }),
+      }).catch(() => {});
+    }
     clearSavedSession();
-    cleanupPeer();
     roomRef.current = null;
+    versionRef.current = 0;
     setRoom(null);
     setMyColor(null);
+    setPlayerToken(null);
     setGameMode("online");
     setIsBotThinking(false);
     setError(null);
@@ -833,18 +602,18 @@ export function OthelloGame() {
   if (!myColor || !room) {
     return (
       <main className="min-h-screen flex flex-col items-center justify-center px-4 py-10">
-        <div className="w-full max-w-4xl">
+        <div className="w-full max-w-5xl">
           <div className="text-center mb-10">
             <div className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-emerald-500/10 border border-emerald-400/25 text-emerald-300 text-xs font-medium mb-4">
               <Sparkles className="w-3.5 h-3.5" />
-              بازی دو نفره آنلاین با رمز دلخواه
+              بازی دو نفره آنلاین با رمز دلخواه + بازی با ربات
             </div>
             <h1 className="text-4xl sm:text-5xl font-extrabold tracking-tight text-white mb-3">
               اتلو <span className="text-emerald-400">آنلاین</span>
             </h1>
             <p className="text-slate-400 text-sm sm:text-base max-w-lg mx-auto">
-              یک رمز دلخواه بساز و به دوستت بگو؛ هر دو با همان رمز وارد اتاق می‌شوید و
-              بازی می‌کنید.
+              یک رمز دلخواه بساز و به دوستت بگو تا با همان رمز وارد شود، یا جداگانه با
+              ربات بازی کن.
             </p>
           </div>
 
@@ -883,9 +652,8 @@ export function OthelloGame() {
                 </div>
                 <h2 className="text-xl font-bold text-white mb-2">ساخت اتاق با رمز</h2>
                 <p className="text-sm text-slate-400 leading-relaxed mb-4">
-                  یک رمز دلخواه وارد کن. اگر این رمز در بازی فعالی استفاده نشده باشد،
-                  اتاق با مهره <span className="text-white font-semibold">سیاه</span>{" "}
-                  ساخته می‌شود.
+                  یک رمز دلخواه وارد کن. اگر در بازی فعالی استفاده نشده باشد، اتاق با مهره{" "}
+                  <span className="text-white font-semibold">سیاه</span> ساخته می‌شود.
                 </p>
                 <input
                   type="text"
@@ -1056,7 +824,7 @@ export function OthelloGame() {
             {gameMode === "online" && (
               <span className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-500/10 border border-emerald-400/25 text-emerald-300 text-xs px-3 py-2">
                 <Wifi className="w-3.5 h-3.5" />
-                اتصال مستقیم
+                آنلاین
               </span>
             )}
             <button
@@ -1077,7 +845,7 @@ export function OthelloGame() {
               myColor={myColor}
               currentTurn={room.turn}
               isPlaying={room.status === "playing"}
-              isSubmitting={false}
+              isSubmitting={isSubmittingMove}
               lastMove={room.lastMove}
               lastFlipped={room.lastFlipped}
               moveCount={room.moveCount}
