@@ -1,18 +1,10 @@
 import type { Metadata } from "next";
-import { Vazirmatn } from "next/font/google";
 import "./globals.css";
-
-const vazirmatn = Vazirmatn({
-  subsets: ["arabic", "latin"],
-  weight: ["400", "500", "600", "700", "800"],
-  variable: "--font-vazirmatn",
-  display: "swap",
-});
 
 export const metadata: Metadata = {
   title: "اتلو آنلاین | بازی دو نفره با رمز اتاق",
   description:
-    "بازی کلاسیک اتلو (Othello / Reversi) دو نفره آنلاین با ساخت رمز اتاق اختصاصی بدون نیاز به دیتابیس",
+    "بازی کلاسیک اتلو (Othello / Reversi) دو نفره آنلاین با ساخت رمز اتاق اختصاصی و بازی با ربات",
 };
 
 export default function RootLayout({
@@ -21,7 +13,19 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   return (
-    <html lang="fa" dir="rtl" className={vazirmatn.variable}>
+    <html lang="fa" dir="rtl">
+      <head>
+        <link rel="preconnect" href="https://fonts.googleapis.com" />
+        <link
+          rel="preconnect"
+          href="https://fonts.gstatic.com"
+          crossOrigin="anonymous"
+        />
+        <link
+          href="https://fonts.googleapis.com/css2?family=Vazirmatn:wght@400;500;600;700;800&display=swap"
+          rel="stylesheet"
+        />
+      </head>
       <body className="min-h-screen bg-[#07130f] text-slate-100 antialiased selection:bg-emerald-500/30">
         {children}
       </body>
